@@ -1,0 +1,175 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+/* WIFI */
+const char* ssid = "desk123";
+const char* password = "9360032793";
+
+/* OBJECTS */
+WebServer server(80);
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+/* HISTORY SIZE */
+#define HISTORY 25
+
+/* SENSOR VALUES */
+float voltageVal, tempVal;
+int gasVal, soundVal, lightVal, distance;
+int anomalyScore = 0;
+int seqCounter = 0;
+
+/* HISTORY BUFFERS */
+float vHist[HISTORY], tHist[HISTORY], gHist[HISTORY];
+float sHist[HISTORY], lHist[HISTORY], dHist[HISTORY];
+int histIndex = 0;
+
+/* HTML PAGE */
+String htmlPage() {
+
+  String state;
+  if (anomalyScore < 30) state = "NORMAL";
+  else if (anomalyScore < 60) state = "DEGRADING";
+  else if (anomalyScore < 85) state = "WARNING";
+  else state = "FAILURE EXPECTED";
+
+  String cls = (anomalyScore < 60) ? "ok" : (anomalyScore < 85 ? "warn" : "alert");
+
+  String page = "<!DOCTYPE html><html><head>";
+  page += "<meta http-equiv='refresh' content='2'>";
+  page += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+  page += "<style>";
+
+  page += "body{margin:0;background:#020617;color:#e5e7eb;font-family:Arial}";
+  page += ".header{padding:20px;text-align:center;background:#020617;border-bottom:1px solid #1e293b}";
+  page += ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:15px;padding:20px}";
+  page += ".card{padding:18px;border-radius:12px;background:#0b1220;border:1px solid #1e293b;text-align:center}";
+  page += ".title{opacity:.8}";
+  page += ".value{font-size:26px;font-weight:bold;margin-top:6px}";
+  page += ".ok{border-left:6px solid #22c55e}";
+  page += ".warn{border-left:6px solid #fb923c}";
+  page += ".alert{border-left:6px solid #ef4444}";
+  page += ".status{margin:20px;padding:18px;text-align:center;font-size:24px;border-radius:12px}";
+  page += "canvas{background:#020617;border:1px solid #1e293b;border-radius:12px}";
+  page += ".legend{display:flex;gap:15px;padding:10px 20px;font-size:14px}";
+  page += ".box{width:12px;height:12px;display:inline-block;margin-right:6px}";
+  page += "</style></head><body>";
+
+  page += "<div class='header'><h1>SMART INDUSTRIAL MONITORING SYSTEM</h1>";
+  page += "<div>ESP32 IP: " + WiFi.localIP().toString() + "</div></div>";
+
+  page += "<div class='grid'>";
+  page += "<div class='card " + cls + "'><div class='title'>Voltage</div><div class='value'>" + String(voltageVal,2) + " V</div></div>";
+  page += "<div class='card " + cls + "'><div class='title'>Temperature</div><div class='value'>" + String(tempVal,1) + " C</div></div>";
+  page += "<div class='card " + cls + "'><div class='title'>Gas</div><div class='value'>" + String(gasVal) + "</div></div>";
+  page += "<div class='card " + cls + "'><div class='title'>Noise</div><div class='value'>" + String(soundVal) + "</div></div>";
+  page += "<div class='card " + cls + "'><div class='title'>Light</div><div class='value'>" + String(lightVal) + "</div></div>";
+  page += "<div class='card " + cls + "'><div class='title'>Distance</div><div class='value'>" + String(distance) + " cm</div></div>";
+  page += "</div>";
+
+  page += "<div class='status " + cls + "'>";
+  page += "ANOMALY SCORE: " + String(anomalyScore) + " | " + state + "</div>";
+
+  page += "<div style='padding:20px'>";
+  page += "<canvas id='graph' width='900' height='320'></canvas></div>";
+
+  page += "<div class='legend'>";
+  page += "<div><span class='box' style='background:#22c55e'></span>Voltage</div>";
+  page += "<div><span class='box' style='background:#ef4444'></span>Temperature</div>";
+  page += "<div><span class='box' style='background:#facc15'></span>Gas</div>";
+  page += "<div><span class='box' style='background:#38bdf8'></span>Noise</div>";
+  page += "<div><span class='box' style='background:#a855f7'></span>Light</div>";
+  page += "<div><span class='box' style='background:#fb923c'></span>Distance</div>";
+  page += "</div>";
+
+  page += "<script>";
+  page += "const c=document.getElementById('graph'),ctx=c.getContext('2d');";
+  page += "ctx.clearRect(0,0,c.width,c.height);";
+  page += "function draw(data,col){ctx.beginPath();ctx.strokeStyle=col;";
+  page += "for(let i=0;i<data.length;i++){let x=i*(900/data.length);let y=320-(data[i]*320);";
+  page += "if(i==0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}ctx.stroke();}";
+
+  auto addPlot = [&](float* arr, float div, String color) {
+    page += "draw([";
+    for (int i = 0; i < HISTORY; i++) {
+      int idx = (histIndex + i) % HISTORY;
+      page += String(arr[idx] / div, 3);
+      if (i < HISTORY - 1) page += ",";
+    }
+    page += "],'" + color + "');";
+  };
+
+  addPlot(vHist, 6.0, "#22c55e");
+  addPlot(tHist, 50.0, "#ef4444");
+  addPlot(gHist, 2000.0, "#facc15");
+  addPlot(sHist, 1500.0, "#38bdf8");
+  addPlot(lHist, 3000.0, "#a855f7");
+  addPlot(dHist, 200.0, "#fb923c");
+
+  page += "</script></body></html>";
+  return page;
+}
+
+/* ROOT */
+void handleRoot() {
+  server.send(200, "text/html", htmlPage());
+}
+
+/* SETUP */
+void setup() {
+  Serial.begin(9600);
+  lcd.init();
+  lcd.backlight();
+
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) delay(500);
+
+  lcd.print("WiFi Connected");
+  lcd.setCursor(0,1);
+  lcd.print(WiFi.localIP());
+
+  Serial.print("ESP32 IP: ");
+  Serial.println(WiFi.localIP());
+
+  server.on("/", handleRoot);
+  server.begin();
+}
+
+/* LOOP */
+void loop() {
+  server.handleClient();
+
+  static int phase = 0;
+  phase++;
+
+  voltageVal = (phase < 30) ? random(480,500)/100.0 : random(450,480)/100.0;
+  tempVal    = (phase < 30) ? random(192,196)/10.0 : random(200,240)/10.0;
+  gasVal     = (phase < 30) ? random(400,700) : random(800,1300);
+  soundVal   = (phase < 30) ? random(300,600) : random(700,1200);
+  lightVal   = random(1000,2200);
+  distance   = random(25,80);
+
+  anomalyScore = 0;
+  if (voltageVal < 4.7) anomalyScore += 20;
+  if (tempVal > 21.0) anomalyScore += 20;
+  if (gasVal > 900) anomalyScore += 20;
+  if (soundVal > 800) anomalyScore += 20;
+  if (distance < 40) anomalyScore += 20;
+
+  if (anomalyScore >= 60) seqCounter++;
+  else seqCounter = 0;
+
+  if (seqCounter >= 3) anomalyScore = 95;
+
+  vHist[histIndex] = voltageVal;
+  tHist[histIndex] = tempVal;
+  gHist[histIndex] = gasVal;
+  sHist[histIndex] = soundVal;
+  lHist[histIndex] = lightVal;
+  dHist[histIndex] = distance;
+
+  histIndex = (histIndex + 1) % HISTORY;
+
+  delay(2000);
+}
